@@ -1,167 +1,171 @@
 #!/usr/bin/env python3
-"""Rank Roblox games likely to break out in the next 30 days.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-For each snapshot in /input/<id>.in, write /output/<id>.out containing
-{"ranked": [...]} with at most ten eligible game ids (visits < 25000),
-best first. Pure standard library, deterministic.
+Reads every /input/<id>.in snapshot and writes /output/<id>.out with
+{"ranked": [...]}. Pure standard library, deterministic.
 
-Scoring idea, in brief:
-- Cap one-day spikes before measuring anything, so a single viral day
-  cannot masquerade as sustained growth.
-- Measure each game's recent daily level and its recent log-growth trend,
-  combine those with a quality signal (favourites share and session
-  length), and project visits 30 days ahead.
-- A week-level gate looks at whether the whole catalogue is heating up;
-  in a cold week emit nothing, in a lukewarm week emit only the top few.
+Method (see SPEC.md):
+  1. Winsorize each game's daily series at cap = max(3 * median(daily), 50).
+  2. Recent level = mean of the last 3 winsorized days; recent log-slope =
+     least-squares slope of log(max(v, 1)) over the last 7 winsorized days
+     (all days if the series is shorter than 7).
+  3. Quality q from favorites rate and session length (pooled practice
+     means/SDs), clipped to [-2, 2].
+  4. Projected 30-day total: daily rate g = clip(slope, -0.05, 0.20),
+     growth horizon H = max(10 + 2*q, 2) days; each of the next 30 days
+     adds the current level, which grows by (1+g) for H steps, then
+     stays flat. Rank eligible games (visits < 25000) by projected
+     total, descending, ties by id ascending.
+  5. Week gate: drift of established games (visits >= 25000) between
+     the two halves of the series, averaged with the median eligible
+     second-half / first-half ratio. gate < 1.00 -> [], < 1.10 -> top 3,
+     < 1.25 -> top 6, else top 10.
 """
 
-import glob
 import json
 import math
 import os
+import sys
+from pathlib import Path
 
-IN_DIR = os.environ.get("RADAR_INPUT_DIR", "/input")
-OUT_DIR = os.environ.get("RADAR_OUTPUT_DIR", "/output")
-
-ELIGIBLE_MAX_VISITS = 25000
-FORECAST_DAYS = 30
-
-# Pooled mean / sd of the favourites ratio and session length across the
-# eligible games of the practice snapshots; used to z-score quality.
-FAV_MEAN = 0.05246721000601697
-FAV_SD = 0.02984697492663668
-SESSION_MEAN = 13.898709677419355
-SESSION_SD = 7.748135707201969
+FAVR_MEAN = 0.05246721000601697
+FAVR_SD = 0.02984697492663668
+SESS_MEAN = 13.898709677419355
+SESS_SD = 7.748135707201969
 
 
-def clamp(value, low, high):
-    if value < low:
-        return low
-    if value > high:
-        return high
-    return value
-
-
-def middle(values):
-    ordered = sorted(values)
-    n = len(ordered)
+def median(values):
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
     mid = n // 2
     if n % 2:
-        return float(ordered[mid])
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+        return float(s[mid])
+    return (s[mid - 1] + s[mid]) / 2.0
 
 
-def capped_series(daily):
-    """Winsorize: no single day may exceed max(3 * median, 50)."""
-    limit = max(3.0 * middle(daily), 50.0)
-    return [day if day <= limit else limit for day in daily]
+def clip(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
 
 
-def least_squares_slope(xs, ys):
-    n = len(xs)
-    mean_x = sum(xs) / n
-    mean_y = sum(ys) / n
-    top = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
-    bottom = sum((x - mean_x) ** 2 for x in xs)
-    return top / bottom if bottom else 0.0
+def winsorize(daily):
+    cap = max(3.0 * median(daily), 50.0)
+    return [v if v < cap else cap for v in daily]
 
 
-def forecast_total(game):
-    """Visits now plus projected daily visits for the next 30 days."""
-    series = capped_series(game["daily_visits"])
+def log_slope(wins):
+    ys = [math.log(v if v > 1 else 1.0) for v in wins[-7:]]
+    n = len(ys)
+    if n < 2:
+        return 0.0
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    num = 0.0
+    den = 0.0
+    for i, y in enumerate(ys):
+        dx = i - mx
+        num += dx * (y - my)
+        den += dx * dx
+    return num / den if den else 0.0
 
-    # Recent level: average of the last three (capped) days.
-    recent = series[-3:]
-    level = sum(recent) / len(recent)
 
-    # Recent trend: slope of log daily visits over the last seven days;
-    # for a shorter series use the last len//2 days, at least two.
-    if len(series) >= 7:
-        window = series[-7:]
-    else:
-        window = series[-max(2, len(series) // 2):]
-    logged = [math.log(day if day > 1 else 1) for day in window]
-    slope = least_squares_slope(list(range(len(window))), logged)
+def ratio(second, first):
+    if first <= 0:
+        return 1.0 if second <= 0 else 2.0
+    return second / first
 
-    visits = game["visits"]
-    fav_share = game["favorites"] / visits if visits else 0.0
-    quality = (
-        (fav_share - FAV_MEAN) / FAV_SD
-        + (game["avg_session_min"] - SESSION_MEAN) / SESSION_SD
-    ) / 2.0
-    quality = clamp(quality, -2.0, 2.0)
 
-    growth = clamp(slope, -0.05, 0.20)
-    horizon = max(10.0 + 2.0 * quality, 2.0)
-
+def project(game, wins):
+    visits = game.get("visits", 0) or 0
+    level = sum(wins[-3:]) / len(wins[-3:]) if wins else 0.0
+    slope = log_slope(wins)
+    favr = (game.get("favorites", 0) or 0) / visits if visits else 0.0
+    sess = float(game.get("avg_session_min", 0) or 0)
+    q = ((favr - FAVR_MEAN) / FAVR_SD + (sess - SESS_MEAN) / SESS_SD) / 2.0
+    q = clip(q, -2.0, 2.0)
+    g = clip(slope, -0.05, 0.20)
+    horizon = max(10.0 + 2.0 * q, 2.0)
     total = float(visits)
-    current = level
-    for day in range(FORECAST_DAYS):
-        total += current
+    cur = level
+    for day in range(30):
+        total += cur
         if day < horizon:
-            current *= 1.0 + growth
+            cur *= 1.0 + g
     return total
 
 
-def half_ratio(daily):
-    """Second-half mean daily visits divided by first-half mean."""
-    cut = len(daily) // 2
-    first = daily[:cut]
-    second = daily[cut:]
-    first_mean = sum(first) / len(first) if first else 0.0
-    second_mean = sum(second) / len(second) if second else 0.0
-    if first_mean > 0:
-        return second_mean / first_mean
-    if second_mean == 0:
-        return 1.0
-    return float("inf")
-
-
-def pick_count(games):
-    """0, 3, 6 or 10, from the week gate."""
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX_VISITS]
-    if not eligible:
-        return 0
-
-    median_ratio = middle([half_ratio(g["daily_visits"]) for g in eligible])
-
-    big = [g for g in games if g["visits"] >= ELIGIBLE_MAX_VISITS]
-    if big:
-        first_sum = sum(sum(g["daily_visits"][: len(g["daily_visits"]) // 2]) for g in big)
-        second_sum = sum(sum(g["daily_visits"][len(g["daily_visits"]) // 2:]) for g in big)
-        drift = second_sum / first_sum if first_sum > 0 else median_ratio
-    else:
-        drift = median_ratio
-
-    gate = (drift + median_ratio) / 2.0
-    if gate < 1.00:
-        return 0
-    if gate < 1.10:
-        return 3
-    if gate < 1.25:
-        return 6
-    return 10
-
-
-def rank_games(snapshot):
-    games = snapshot["games"]
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX_VISITS]
+def rank_snapshot(data):
+    games = data.get("games", []) or []
+    eligible = []
+    established = []
+    for game in games:
+        daily = [float(v) for v in (game.get("daily_visits") or [])]
+        if not daily:
+            continue
+        wins = winsorize(daily)
+        if (game.get("visits", 0) or 0) < 25000:
+            eligible.append((game, wins, daily))
+        else:
+            established.append((game, wins, daily))
     if not eligible:
         return []
-    ordered = sorted(eligible, key=lambda g: (-forecast_total(g), g["id"]))
-    return [g["id"] for g in ordered[: pick_count(games)]]
+
+    # Week gate: second-half / first-half drift.
+    h0 = len(eligible[0][2]) // 2
+    if h0 < 1:
+        h0 = 1
+    ratios = []
+    for _game, _wins, daily in eligible:
+        ratios.append(ratio(sum(daily[h0:]) / max(len(daily[h0:]), 1),
+                            sum(daily[:h0]) / max(len(daily[:h0]), 1)))
+    med_r = median(ratios)
+    drift = med_r
+    if established:
+        num = 0.0
+        den = 0.0
+        for _game, _wins, daily in established:
+            num += sum(daily[h0:])
+            den += sum(daily[:h0])
+        if den > 0:
+            drift = num / den
+    gate = (drift + med_r) / 2.0
+
+    if gate < 1.00:
+        return []
+    limit = 3 if gate < 1.10 else 6 if gate < 1.25 else 10
+
+    scored = []
+    for game, wins, _daily in eligible:
+        scored.append((project(game, wins), str(game.get("id"))))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [gid for _score, gid in scored[:limit]]
 
 
-def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    for path in sorted(glob.glob(os.path.join(IN_DIR, "*.in"))):
-        case = os.path.splitext(os.path.basename(path))[0]
-        with open(path, encoding="utf-8") as handle:
-            snapshot = json.load(handle)
-        answer = {"ranked": rank_games(snapshot)}
-        with open(os.path.join(OUT_DIR, case + ".out"), "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(answer))
+def process_file(in_path, out_path):
+    with open(in_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ranked = rank_snapshot(data)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": ranked}) + "\n")
+
+
+def main(argv):
+    if len(argv) >= 3:
+        process_file(Path(argv[1]), Path(argv[2]))
+        return 0
+    in_dir = Path(os.environ.get("RADAR_INPUT_DIR", "/input"))
+    out_dir = Path(os.environ.get("RADAR_OUTPUT_DIR", "/output"))
+    if len(argv) >= 2:
+        # Single case id, e.g. `python3 main.py p01`.
+        case = argv[1]
+        process_file(in_dir / (case + ".in"), out_dir / (case + ".out"))
+        return 0
+    for in_path in sorted(in_dir.glob("*.in")):
+        process_file(in_path, out_dir / (in_path.stem + ".out"))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv))
