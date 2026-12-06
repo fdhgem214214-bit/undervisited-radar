@@ -18,8 +18,9 @@ Method (see SPEC.md):
      total, descending, ties by id ascending.
   5. Week gate: drift of established games (visits >= 25000) between
      the two halves of the series, averaged with the median eligible
-     second-half / first-half ratio. gate < 1.00 -> [], < 1.10 -> top 3,
-     < 1.25 -> top 6, else top 10.
+     second-half / first-half ratio. gate < 1.00 -> []; otherwise the
+     3-vs-6 pick tier uses the eligible median alone (< 1.10 -> top 3,
+     else top 6 unless gate >= 1.25 -> top 10).
 """
 
 import json
@@ -32,6 +33,13 @@ FAVR_MEAN = 0.05246721000601697
 FAVR_SD = 0.02984697492663668
 SESS_MEAN = 13.898709677419355
 SESS_SD = 7.748135707201969
+# Week-gate thresholds: below GATE_EMPTY the week is treated as a
+# no-breakout week; MED_SPLIT separates the 3-pick from the 6-pick tier
+# on the eligible median; GATE_TOP separates the 6-pick from the 10-pick
+# tier on the combined gate.
+GATE_EMPTY = 1.00
+MED_SPLIT = 1.10
+GATE_TOP = 1.25
 
 
 def median(values):
@@ -131,9 +139,14 @@ def rank_snapshot(data):
             drift = num / den
     gate = (drift + med_r) / 2.0
 
-    if gate < 1.00:
+    if gate < GATE_EMPTY:
         return []
-    limit = 3 if gate < 1.10 else 6 if gate < 1.25 else 10
+    # Pick-count tier: the 3-vs-6 split uses the eligible median alone,
+    # because established-game drift is noisy for sizing (p06: drift 0.92
+    # while the eligible median is 1.13, so the combined gate understates
+    # it); the jump to 10 still needs the combined gate to clear GATE_TOP,
+    # i.e. both signals agreeing the week is strong.
+    limit = 3 if med_r < MED_SPLIT else 6 if gate < GATE_TOP else 10
 
     scored = []
     for game, wins, _daily in eligible:
